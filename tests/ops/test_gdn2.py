@@ -23,7 +23,7 @@ from fla.ops.gdn2 import (
 )
 from fla.ops.gdn2.fused_recurrent import fused_recurrent_gdn2_fwd
 from fla.ops.kda import naive_kda_gate, naive_kda_lowerbound_gate
-from fla.utils import IS_NPU, assert_close, device
+from fla.utils import IS_NPU, assert_close, device, is_ascend_950, testing
 
 
 @pytest.mark.parametrize(
@@ -563,6 +563,34 @@ def test_chunk(
     has_dt_bias: bool,
     dtype: torch.dtype,
 ):
+    _assert_chunk_matches_reference(
+        B, T, H, K, V, scale, gate_logit_normalizer, mask_p, has_initial_state, output_final_state,
+        use_qk_l2norm_in_kernel, use_gate_in_kernel, safe_gate, lower_bound, disable_recompute,
+        state_v_first, has_A_log, has_dt_bias, dtype,
+    )
+
+
+def _assert_chunk_matches_reference(
+    B: int,
+    T: int,
+    H: int,
+    K: int,
+    V: int,
+    scale: float,
+    gate_logit_normalizer: float,
+    mask_p: float,
+    has_initial_state: bool,
+    output_final_state: bool,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    safe_gate: bool,
+    lower_bound: float | None,
+    disable_recompute: bool,
+    state_v_first: bool,
+    has_A_log: bool,
+    has_dt_bias: bool,
+    dtype: torch.dtype,
+):
     if safe_gate and IS_NPU and lower_bound not in (None, -5.0):
         pytest.skip('Non-default safe_gate lower_bound coverage targets GPU Triton intra kernels')
 
@@ -724,6 +752,44 @@ def test_chunk(
             assert torch.equal(default_grad, explicit_grad)
 
 
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'K', 'V', 'strict'),
+    [
+        pytest.param(
+            *shape, strict,
+            id=case_id,
+            marks=pytest.mark.skipif(not supported, reason=f'Ascend {reason}'),
+        )
+        for shape, case_id, supported, reason, strict in [
+            ((2, 80, 2, 64, 64), 'dense-inter-product-tail', IS_NPU, 'inter-product tail regression', True),
+            ((1, 129, 2, 128, 128), 'dense-state-tail-T129-K128-V128-float16', is_ascend_950, '950 state tail retiling', True),
+            ((1, 129, 1, 256, 256), 'dense-state-tail-T129-K256-V256-float16', is_ascend_950, '950 state tail fallback', True),
+            ((1, 65, 2, 64, 24), 'wy-v24-wide-k', is_ascend_950, '950 WY backward regression', True),
+        ]
+    ],
+)
+def test_chunk_ascend_regression(B: int, T: int, H: int, K: int, V: int, strict: bool, monkeypatch):
+    if strict:
+        monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
+    _assert_chunk_matches_reference(
+        B, T, H, K, V,
+        scale=1.0,
+        gate_logit_normalizer=1.0,
+        mask_p=0.0,
+        has_initial_state=True,
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=True,
+        use_gate_in_kernel=False,
+        safe_gate=False,
+        lower_bound=None,
+        disable_recompute=False,
+        state_v_first=False,
+        has_A_log=False,
+        has_dt_bias=False,
+        dtype=torch.float16,
+    )
+
+
 @pytest.mark.skipif(IS_NPU, reason='Ascend uses separate intra kernels whose anchors are unchanged')
 @pytest.mark.parametrize(
     ('T', 'P', 'H', 'K', 'V', 'cu_seqlens', 'use_gate_in_kernel'),
@@ -826,6 +892,8 @@ def test_chunk_causality(
             (2, 64, 64, 0.0, True, True, True, -5.0, False, False, [0, 1], torch.bfloat16),
             (2, 48, 32, 0.0, True, False, False, None, False, False, [0, 15], torch.float16),
             (2, 64, 128, 0.0, True, True, True, -5.0, False, True, [0, 0, 1, 64, 64, 129, 129], torch.float16),
+            # the packed length is chunk-aligned, but the two sequences have only subchunk alignment.
+            (2, 64, 64, 0.0, True, False, False, None, False, False, [0, 16, 64], torch.float16),
             (2, 64, 64, 0.0, True, False, False, None, False, False, [0, 64, 128], torch.float32),
             (2, 64, 32, 0.5, False, False, True, -5.0, False, False, [0, 1, 17, 38], torch.float16),
             (2, 64, 64, 0.0, True, True, False, None, False, False, [0, 100, 300, 512], torch.float16),
@@ -850,9 +918,13 @@ def test_chunk_varlen(
     state_v_first: bool,
     cu_seqlens: list[int],
     dtype: torch.dtype,
+    monkeypatch,
 ):
     if safe_gate and IS_NPU and lower_bound not in (None, -5.0):
         pytest.skip('Non-default safe_gate lower_bound coverage targets GPU Triton intra kernels')
+
+    if IS_NPU and cu_seqlens in ([0, 16, 64], [0, 64, 128]):
+        monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
 
     torch.manual_seed(42)
     has_empty_segment = any(bos == eos for bos, eos in zip(cu_seqlens[:-1], cu_seqlens[1:]))
@@ -986,12 +1058,12 @@ def test_chunk_varlen(
 
 
 @pytest.mark.parametrize(
-    ('K', 'V', 'has_initial_state', 'state_v_first', 'cu_seqlens'),
+    ('K', 'V', 'has_initial_state', 'state_v_first', 'cu_seqlens', 'dtype'),
     [
-        pytest.param(128, 128, True, False, None, id='dense-D128'),
-        pytest.param(64, 128, False, True, None, id='dense-K64-V128-no_initial_state-state_v_first'),
-        pytest.param(48, 32, True, False, [0, 0, 15, 100, 100, 260], id='varlen-K48-V32-empty_seq'),
-        pytest.param(128, 64, True, True, [0, 1, 64, 130], id='varlen-K128-V64-state_v_first'),
+        pytest.param(128, 128, True, False, None, torch.bfloat16, id='dense-D128'),
+        pytest.param(64, 128, False, True, None, torch.bfloat16, id='dense-K64-V128-no_initial_state-state_v_first'),
+        pytest.param(48, 32, True, False, [0, 0, 15, 100, 100, 260], torch.bfloat16, id='varlen-K48-V32-empty_seq'),
+        pytest.param(128, 64, True, True, [0, 1, 64, 130], torch.float16, id='varlen-K128-V64-state_v_first'),
     ],
 )
 @torch.inference_mode()
@@ -1001,10 +1073,10 @@ def test_chunk_return_intermediate_states(
     has_initial_state: bool,
     state_v_first: bool,
     cu_seqlens: list[int] | None,
+    dtype: torch.dtype,
 ):
     """Verify inference-mode chunk_gdn2 outputs, final states, and per-chunk intermediate states."""
     torch.manual_seed(42)
-    dtype = torch.bfloat16
     chunk_size = 64
     B, T, H = (1, cu_seqlens[-1], 2) if cu_seqlens is not None else (2, 160, 2)
     offsets = cu_seqlens if cu_seqlens is not None else [0, T]
@@ -1039,7 +1111,8 @@ def test_chunk_return_intermediate_states(
         A_log=A_log,
         dt_bias=dt_bias,
     )
-    assert tri_h.dtype == dtype
+    assert tri_h.dtype == k.dtype
+    assert tri_ht.dtype == torch.float32
 
     g_ref = naive_kda_gate(g=g.float(), A_log=A_log, dt_bias=dt_bias)
     ref_os, ref_hts, ref_hs = [], [], []
@@ -1064,9 +1137,47 @@ def test_chunk_return_intermediate_states(
             ref_os.append(o_chunk)
         ref_hts.append(state.transpose(-1, -2) if state_v_first else state)
 
+    ref_h = torch.stack(ref_hs, dim=1)
+    assert tri_h.shape == ref_h.shape
     assert_close('o', torch.cat(ref_os, dim=1), tri_o, 0.005)
     assert_close('ht', torch.cat(ref_hts, dim=0), tri_ht, 0.005)
-    assert_close('h', torch.stack(ref_hs, dim=1), tri_h, 0.005)
+    assert_close('h', ref_h, tri_h, 0.005)
+
+
+@pytest.mark.skipif(not IS_NPU, reason='Ascend inter-product mask coverage')
+@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
+@pytest.mark.parametrize(
+    ('B', 'T', 'cu_seqlens', 'dtype', 'expected'),
+    [
+        pytest.param(2, 80, None, torch.float16, True, id='dense-tail'),
+        pytest.param(1, 64, [0, 16, 64], torch.float16, True, id='packed-tail'),
+        pytest.param(1, 128, [0, 64, 128], torch.float32, False, id='packed-aligned'),
+    ],
+)
+def test_triton_ascend_inter_product_mask(
+    B: int,
+    T: int,
+    cu_seqlens: list[int] | None,
+    dtype: torch.dtype,
+    expected: bool,
+    monkeypatch,
+):
+    from fla.ops.gdn2.backends.triton_ascend import chunk_fwd_intra
+    from fla.ops.gdn2.chunk_fwd_intra import chunk_gdn2_fwd_intra
+
+    launch_inter_kernel = chunk_fwd_intra.launch_inter_kernel
+    masks = []
+
+    def record_launch(kernel, *, nt, bh_total, kernel_kwargs):
+        if kernel is chunk_fwd_intra.chunk_gdn2_fwd_kernel_inter_products_npu:
+            masks.append(kernel_kwargs['MASK_DMA'])
+        launch_inter_kernel(kernel, nt=nt, bh_total=bh_total, kernel_kwargs=kernel_kwargs)
+
+    monkeypatch.setattr(chunk_fwd_intra, 'launch_inter_kernel', record_launch)
+    x = torch.zeros(B, T, 2, 64, dtype=dtype, device=device)
+    offsets = torch.tensor(cu_seqlens, dtype=torch.long, device=device) if cu_seqlens is not None else None
+    chunk_gdn2_fwd_intra(q=x, k=x, v=x, gk=x, b=x, w_gate=x, scale=1.0, cu_seqlens=offsets)
+    assert masks and all(mask is expected for mask in masks), f'expected MASK_DMA={expected}, got {masks}'
 
 
 @pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
