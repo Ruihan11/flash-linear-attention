@@ -224,6 +224,7 @@ jobs:
             tests/ops/test_deltaformer.py \
             tests/ops/test_forgetting_attn.py \
             tests/ops/test_gated_oja_rule2.py \
+            tests/ops/test_gla.py \
             tests/ops/test_lightning_attn.py \
             tests/ops/test_momentum_delta.py \
             tests/ops/test_oja.py \
@@ -249,6 +250,7 @@ jobs:
             tests/ops/test_hgrn.py \
             tests/ops/utils/test_rounding.py \
             tests/ops/test_gka.py \
+            tests/ops/test_triadic_gdn.py \
             tests/ops/test_linear_attn.py \
             tests/test_dependency_finder.py \
             tests/test_dispatch.py \
